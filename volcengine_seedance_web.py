@@ -22,6 +22,8 @@ import errno
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from functools import lru_cache
+from ipaddress import ip_address
 import mimetypes
 import os
 from pathlib import Path
@@ -33,7 +35,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import uuid
 
 
@@ -69,7 +71,8 @@ TERMINAL_SUCCESS = {"succeeded", "completed", "success"}
 TERMINAL_FAILURE = {"failed", "cancelled", "canceled", "expired"}
 
 TASKS: dict[str, dict[str, Any]] = {}
-OUTPUT_DIRS: dict[str, str] = {}
+ACCESS_TEAM = os.getenv("SEEDANCE_ACCESS_TEAM", "").strip()
+ACCESS_AUDIENCE = os.getenv("SEEDANCE_ACCESS_AUDIENCE", "").strip()
 TASK_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
 
@@ -730,7 +733,7 @@ HTML = r"""<!doctype html>
 
           <label>
             Base URL
-            <input id="baseUrl" value="https://ark.cn-beijing.volces.com/api/v3" />
+            <input id="baseUrl" readonly value="https://ark.cn-beijing.volces.com/api/v3" />
           </label>
 
           <label>
@@ -873,7 +876,7 @@ HTML = r"""<!doctype html>
 
           <label>
             本地输出根目录
-            <input id="outputRoot" placeholder="/Users/tusun/Desktop/seedance_web_outputs" />
+            <input id="outputRoot" readonly placeholder="/Users/tusun/Desktop/seedance_web_outputs" />
           </label>
 
           <div class="drop">
@@ -2359,10 +2362,18 @@ def load_tos_security_token() -> str | None:
 
 
 def normalize_base_url(value: str) -> str:
-    value = (value or DEFAULT_BASE_URL).strip().rstrip("/")
-    if value.endswith("/api/v3"):
-        return value
-    return value + "/api/v3"
+    canonical = DEFAULT_BASE_URL
+    if (value or canonical).strip().rstrip("/") not in {canonical, canonical.removesuffix("/api/v3")}:
+        raise ValueError("Only the configured Ark HTTPS endpoint is allowed")
+    return canonical
+
+
+class RejectCredentialRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, "Upstream redirects are disabled", headers, fp)
+
+
+ARK_HTTP = build_opener(RejectCredentialRedirect())
 
 
 def safe_name(value: str) -> str:
@@ -2568,7 +2579,7 @@ def report_tsun_usage(event: dict[str, Any], run_id: str | None = None, output_d
         headers=headers,
     )
     try:
-        with urlopen(request, timeout=8) as response:
+        with ARK_HTTP.open(request, timeout=8) as response:
             response.read()
         log_event("usage.report.ok", run_id=run_id, output_dir=output_dir, operation=event.get("operation"), success=event.get("success"))
         return True
@@ -2577,26 +2588,71 @@ def report_tsun_usage(event: dict[str, Any], run_id: str | None = None, output_d
         return False
 
 
-def resolve_output_root(value: Any = None) -> Path:
-    raw = str(value or "").strip()
-    path = Path(raw).expanduser() if raw else OUTPUT_ROOT
-    if not path.is_absolute():
-        path = (Path.cwd() / path).resolve()
-    else:
-        path = path.resolve()
-    path.mkdir(parents=True, exist_ok=True)
-    if not path.is_dir():
-        raise RuntimeError(f"Output path is not a directory: {path}")
-    return path
-
-
 def output_root_from_body(body: dict[str, Any]) -> Path:
-    return resolve_output_root(body.get("outputRoot"))
+    supplied = body.get("outputRoot")
+    if supplied and Path(supplied).expanduser().resolve() != OUTPUT_ROOT:
+        raise ValueError("Set the output directory on the server with SEEDANCE_OUTPUT_ROOT")
+    return OUTPUT_ROOT
 
 
-def register_output_dir(run_id: str, output_dir: Path) -> None:
-    with TASK_LOCK:
-        OUTPUT_DIRS[run_id] = str(output_dir.resolve())
+def run_directory(run_id: str) -> Path:
+    if not re.fullmatch(r"[0-9]{8}_[0-9]{6}_[0-9]{6}(?:_query|_batch)?", run_id):
+        raise FileNotFoundError("Unknown run")
+    directory = OUTPUT_ROOT / run_id
+    if directory.is_symlink() or directory.resolve().parent != OUTPUT_ROOT:
+        raise FileNotFoundError("Unknown run")
+    return directory
+
+
+def read_run_access(run_id: str) -> dict[str, str]:
+    path = run_directory(run_id) / ".run-access.json"
+    if path.is_symlink():
+        raise FileNotFoundError("Unknown run")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise FileNotFoundError("Unknown run") from None
+    if not isinstance(record, dict) or not record.get("owner"):
+        raise FileNotFoundError("Unknown run")
+    return record
+
+
+def write_run_access(run_id: str, owner: str, task_id: str, video: str = "") -> None:
+    directory = run_directory(run_id)
+    temp = directory / (".access-" + uuid.uuid4().hex)
+    try:
+        with temp.open("x", encoding="utf-8") as stream:
+            json.dump({"owner": owner, "task_id": task_id, "video": video}, stream)
+        temp.replace(directory / ".run-access.json")
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def require_owned_run(run_id: str, owner: str) -> dict[str, str]:
+    record = read_run_access(run_id)
+    if record["owner"] != owner:
+        raise FileNotFoundError("Unknown run")
+    return record
+
+
+def owned_task_ids(owner: str) -> list[str]:
+    ids = {}
+    for directory in sorted(OUTPUT_ROOT.iterdir(), reverse=True):
+        try:
+            record = require_owned_run(directory.name, owner)
+        except FileNotFoundError:
+            continue
+        ids[record["task_id"]] = None
+    return list(ids)
+
+
+def checked_task_id(body: dict[str, Any]) -> str:
+    task_id = body.get("taskId")
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", task_id):
+        raise ValueError("Invalid task ID")
+    if body["_owner"].startswith("access:") and task_id not in owned_task_ids(body["_owner"]):
+        raise FileNotFoundError("Unknown task")
+    return task_id
 
 
 def parse_data_url(data_url: str) -> tuple[str, bytes]:
@@ -2646,6 +2702,8 @@ def http_json(
     payload: dict[str, Any] | None = None,
     timeout: int = DEFAULT_REQUEST_TIMEOUT,
 ) -> dict[str, Any]:
+    if not url.startswith(DEFAULT_BASE_URL + "/"):
+        raise ValueError("Unexpected Ark destination")
     body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = Request(
         url,
@@ -2657,7 +2715,7 @@ def http_json(
         },
     )
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with ARK_HTTP.open(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
@@ -2681,8 +2739,8 @@ def http_json(
 
 def extract_task_id(response: dict[str, Any]) -> str:
     task_id = response.get("id") or response.get("task_id")
-    if not task_id:
-        raise RuntimeError("Create response did not contain id/task_id")
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", task_id):
+        raise RuntimeError("Create response did not contain a valid task ID")
     return str(task_id)
 
 
@@ -2729,22 +2787,35 @@ def auth_enabled() -> bool:
     return bool(WEB_AUTH_PASSWORD)
 
 
-def cloudflare_access_user(headers: Any) -> str:
-    for name in (
-        "Cf-Access-Authenticated-User-Email",
-        "CF-Access-Authenticated-User-Email",
-        "X-Forwarded-Email",
-        "X-Auth-Request-Email",
-    ):
-        value = (headers.get(name) or "").strip()
-        if value:
-            return value[:200]
-    return ""
+@lru_cache(maxsize=4)
+def access_key_client(issuer: str):
+    import jwt
+    return jwt.PyJWKClient(issuer + "/cdn-cgi/access/certs", timeout=5)
+
+
+def cloudflare_access_identity(headers: Any) -> tuple[str, str] | None:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", ACCESS_TEAM) or not ACCESS_AUDIENCE:
+        return None
+    assertion = headers.get("Cf-Access-Jwt-Assertion", "")
+    if not assertion or len(assertion) > 16384:
+        return None
+    import jwt
+    issuer = f"https://{ACCESS_TEAM}.cloudflareaccess.com"
+    try:
+        key = access_key_client(issuer).get_signing_key_from_jwt(assertion)
+        claims = jwt.decode(assertion, key.key, algorithms=["RS256"], audience=ACCESS_AUDIENCE,
+                            issuer=issuer, options={"require": ["exp", "sub", "iat", "aud", "iss"]})
+    except jwt.PyJWTError:
+        return None
+    subject = claims.get("sub")
+    if not isinstance(subject, str) or not subject:
+        return None
+    return "access:" + subject, str(claims.get("email") or subject)
 
 
 def basic_auth_user(header: str | None) -> str | None:
     if not auth_enabled():
-        return ""
+        return None
     if not header or not header.startswith("Basic "):
         return None
     try:
@@ -2775,7 +2846,7 @@ def bool_env_value(value: str) -> bool | None:
 def host_is_local(headers: Any) -> bool:
     host = (headers.get("Host") or "").strip().lower()
     if not host:
-        return True
+        return False
     if host.startswith("[") and "]" in host:
         hostname = host[1:host.index("]")]
     else:
@@ -2783,11 +2854,16 @@ def host_is_local(headers: Any) -> bool:
     return hostname in {"localhost", "127.0.0.1", "::1"}
 
 
-def browser_api_key_allowed(headers: Any) -> bool:
-    configured = bool_env_value(SEEDANCE_ALLOW_BROWSER_API_KEY)
-    if configured is not None:
-        return configured
-    return host_is_local(headers)
+def local_session(handler) -> bool:
+    try:
+        peer = ip_address(handler.client_address[0])
+    except ValueError:
+        return False
+    return HOST in {"127.0.0.1", "::1", "localhost"} and peer.is_loopback and host_is_local(handler.headers)
+
+
+def browser_api_key_allowed(handler) -> bool:
+    return local_session(handler) and bool_env_value(SEEDANCE_ALLOW_BROWSER_API_KEY) is not False
 
 
 def server_or_local_api_key(body: dict[str, Any]) -> str:
@@ -2848,8 +2924,8 @@ def create_task(body: dict[str, Any]) -> dict[str, Any]:
 
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output_root = output_root_from_body(body)
-    output_dir = output_root / run_id
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = run_directory(run_id)
+    output_dir.mkdir(mode=0o700, exist_ok=False)
     log_event(
         "task.create.start",
         run_id=run_id,
@@ -2902,6 +2978,7 @@ def create_task(body: dict[str, Any]) -> dict[str, Any]:
         )
         raise
     task_id = extract_task_id(response)
+    write_run_access(run_id, body["_owner"], task_id)
     write_json(output_dir / "create_response.json", response)
     log_event(
         "task.create.response",
@@ -2941,7 +3018,6 @@ def create_task(body: dict[str, Any]) -> dict[str, Any]:
     }
     with TASK_LOCK:
         TASKS[run_id] = task
-        OUTPUT_DIRS[run_id] = str(output_dir.resolve())
 
     return {
         "runId": run_id,
@@ -3052,7 +3128,9 @@ def download_task_video(run_id: str) -> dict[str, Any]:
         raise RuntimeError("No video URL found yet")
 
     parsed = urlparse(video_url)
-    suffix = Path(unquote(parsed.path)).suffix or ".mp4"
+    suffix = Path(unquote(parsed.path)).suffix.lower()
+    if suffix not in {".mp4", ".mov", ".webm", ".m4v"}:
+        suffix = ".mp4"
     filename = safe_name(task["task_id"]) + suffix
     output_dir = Path(task["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3079,7 +3157,8 @@ def download_task_video(run_id: str) -> dict[str, Any]:
             output_dir,
         )
         raise
-    register_output_dir(run_id, output_dir)
+    access = read_run_access(run_id)
+    write_run_access(run_id, access["owner"], task["task_id"], filename)
     downloaded_bytes = target.stat().st_size
     log_event("task.download.done", run_id=run_id, output_dir=output_dir, task_id=task["task_id"], file_path=str(target), bytes=downloaded_bytes)
 
@@ -3104,9 +3183,11 @@ def download_task_video(run_id: str) -> dict[str, Any]:
     }
 
 
-def download_video_to_dir(video_url: str, output_dir: Path, task_id: str) -> dict[str, str]:
+def download_video_to_dir(video_url: str, output_dir: Path, task_id: str, owner: str) -> dict[str, str]:
     parsed = urlparse(video_url)
-    suffix = Path(unquote(parsed.path)).suffix or ".mp4"
+    suffix = Path(unquote(parsed.path)).suffix.lower()
+    if suffix not in {".mp4", ".mov", ".webm", ".m4v"}:
+        suffix = ".mp4"
     filename = safe_name(task_id) + suffix
     target = output_dir / filename
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3114,7 +3195,7 @@ def download_video_to_dir(video_url: str, output_dir: Path, task_id: str) -> dic
     request = Request(video_url, headers={"User-Agent": "volcengine-seedance-web-test/1.0"})
     with urlopen(request, timeout=180) as response:
         target.write_bytes(response.read())
-    register_output_dir(output_dir.name, output_dir)
+    write_run_access(output_dir.name, owner, task_id, filename)
     log_event("manual.download.done", output_dir=output_dir, task_id=task_id, file_path=str(target), bytes=target.stat().st_size)
     return {
         "filePath": str(target),
@@ -3154,9 +3235,7 @@ def cancel_task_by_id(body: dict[str, Any]) -> dict[str, Any]:
     if not api_key:
         raise RuntimeError("Missing API Key. Set ARK_API_KEY before starting the server.")
 
-    task_id = (body.get("taskId") or "").strip()
-    if not task_id:
-        raise RuntimeError("Missing task id")
+    task_id = checked_task_id(body)
 
     base_url = normalize_base_url(body.get("baseUrl") or DEFAULT_BASE_URL)
     request_timeout = int(body.get("requestTimeout") or DEFAULT_REQUEST_TIMEOUT)
@@ -3181,9 +3260,7 @@ def query_task_by_id(body: dict[str, Any]) -> dict[str, Any]:
     if not api_key:
         raise RuntimeError("Missing API Key. Set ARK_API_KEY before starting the server.")
 
-    task_id = (body.get("taskId") or "").strip()
-    if not task_id:
-        raise RuntimeError("Missing task id")
+    task_id = checked_task_id(body)
 
     base_url = normalize_base_url(body.get("baseUrl") or DEFAULT_BASE_URL)
     request_timeout = int(body.get("requestTimeout") or DEFAULT_REQUEST_TIMEOUT)
@@ -3197,8 +3274,8 @@ def query_task_by_id(body: dict[str, Any]) -> dict[str, Any]:
     )
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f_query")
     output_root = output_root_from_body(body)
-    output_dir = output_root / run_id
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = run_directory(run_id)
+    output_dir.mkdir(mode=0o700, exist_ok=False)
     write_json(
         output_dir / "run_metadata.json",
         {
@@ -3211,8 +3288,10 @@ def query_task_by_id(body: dict[str, Any]) -> dict[str, Any]:
         },
     )
     write_json(output_dir / "latest_task_response.json", response)
+    write_run_access(run_id, body["_owner"], task_id)
 
     task = {
+        "auth_user": body["_authUser"],
         "run_id": run_id,
         "task_id": task_id,
         "api_key": api_key,
@@ -3225,7 +3304,6 @@ def query_task_by_id(body: dict[str, Any]) -> dict[str, Any]:
     }
     with TASK_LOCK:
         TASKS[run_id] = task
-        OUTPUT_DIRS[run_id] = str(output_dir.resolve())
 
     log_event(
         "task.query_by_id.response",
@@ -3259,17 +3337,16 @@ def query_local_tasks(body: dict[str, Any]) -> dict[str, Any]:
     should_download = bool(body.get("download"))
     output_root = output_root_from_body(body)
     scan_roots = [output_root]
-    if output_root != OUTPUT_ROOT:
-        scan_roots.append(OUTPUT_ROOT)
     results: list[dict[str, Any]] = []
-    task_ids = local_task_ids(scan_roots)
-    log_event("task.query_local.start", output_root=output_root, scan_roots=[str(root) for root in scan_roots], task_count=len(task_ids), download=should_download)
+    task_ids = (owned_task_ids(body["_owner"]) if body["_owner"].startswith("access:")
+                else local_task_ids(scan_roots))
+    log_event("task.query_local.start", output_root=str(output_root), scan_roots=[str(root) for root in scan_roots], task_count=len(task_ids), download=should_download)
 
     for task_id in task_ids:
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f_batch")
-        output_dir = output_root / run_id
-        output_dir.mkdir(parents=True, exist_ok=True)
-        register_output_dir(run_id, output_dir)
+        output_dir = run_directory(run_id)
+        output_dir.mkdir(mode=0o700, exist_ok=False)
+        write_run_access(run_id, body["_owner"], task_id)
         item: dict[str, Any] = {
             "taskId": task_id,
             "runId": run_id,
@@ -3300,13 +3377,13 @@ def query_local_tasks(body: dict[str, Any]) -> dict[str, Any]:
             item.update({"status": status, "task": response, "videoUrl": video_url})
             log_event("task.query_local.item", run_id=run_id, output_dir=output_dir, task_id=task_id, status=status, has_video_url=bool(video_url), response=response)
             if should_download and video_url:
-                item.update(download_video_to_dir(video_url, output_dir, task_id))
+                item.update(download_video_to_dir(video_url, output_dir, task_id, body["_owner"]))
         except Exception as exc:
             item["error"] = str(exc)
             log_event("task.query_local.item_error", run_id=run_id, output_dir=output_dir, task_id=task_id, error=str(exc))
         results.append(item)
 
-    log_event("task.query_local.done", output_root=output_root, count=len(results), errors=sum(1 for item in results if item.get("error")))
+    log_event("task.query_local.done", output_root=str(output_root), count=len(results), errors=sum(1 for item in results if item.get("error")))
     return {
         "checkedAt": now_iso(),
         "count": len(results),
@@ -3326,6 +3403,9 @@ def list_tasks(body: dict[str, Any]) -> dict[str, Any]:
     request_timeout = max(30, min(request_timeout, 1800))
     page_size = int(body.get("pageSize") or 10)
     page_size = max(1, min(page_size, 50))
+    if body["_owner"].startswith("access:"):
+        ids = owned_task_ids(body["_owner"])[:page_size]
+        return {"response": {"items": [{"id": task_id} for task_id in ids]}}
     log_event("task.list.start", base_url=base_url, page_size=page_size)
     response = http_json(
         "GET",
@@ -3350,20 +3430,20 @@ def check_connection(body: dict[str, Any]) -> dict[str, Any]:
     request_timeout = max(30, min(request_timeout, 1800))
     started = time.monotonic()
     log_event("connection.check.start", base_url=base_url)
-    response = http_json(
+    http_json(
         "GET",
         f"{base_url}/contents/generations/tasks?page_num=1&page_size=1",
         api_key,
         timeout=request_timeout,
     )
     elapsed_ms = round((time.monotonic() - started) * 1000)
-    log_event("connection.check.response", base_url=base_url, elapsed_ms=elapsed_ms, response=response)
+    log_event("connection.check.response", base_url=base_url, elapsed_ms=elapsed_ms)
     return {
         "ok": True,
         "elapsedMs": elapsed_ms,
         "checkedAt": now_iso(),
         "baseUrl": base_url,
-        "response": response,
+        "response": {"reachable": True},
         "logPath": str(LOG_DIR / "seedance_web_events.jsonl"),
     }
 
@@ -3382,6 +3462,14 @@ def tos_config_from_body(body: dict[str, Any]) -> dict[str, Any]:
     timeout = int(body.get("timeout") or config_value(saved, "timeout") or DEFAULT_TOS_TIMEOUT)
     timeout = max(60, min(timeout, 1800))
 
+    if load_tos_secret_key():
+        configured = {
+            "endpoint": os.getenv("TOS_ENDPOINT") or config_value(saved, "endpoint") or DEFAULT_TOS_ENDPOINT,
+            "region": os.getenv("TOS_REGION") or config_value(saved, "region") or DEFAULT_TOS_REGION,
+            "bucket": os.getenv("TOS_BUCKET") or config_value(saved, "bucket"),
+        }
+        if any(body.get(name) and body[name] != expected for name, expected in configured.items()):
+            raise ValueError("Set the TOS destination on the server when using stored credentials")
     if not access_key:
         raise RuntimeError("Missing TOS AccessKey. Fill it in the page or set TOS_ACCESS_KEY_ID.")
     if not secret_key:
@@ -3545,14 +3633,17 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[{now_iso()}] {self.address_string()} {format % args}")
 
     def ensure_authorized(self) -> bool:
-        access_user = cloudflare_access_user(self.headers)
-        if access_user:
-            self.auth_user = access_user
+        if ACCESS_TEAM or ACCESS_AUDIENCE:
+            identity = cloudflare_access_identity(self.headers)
+        elif auth_enabled():
+            username = basic_auth_user(self.headers.get("Authorization"))
+            identity = ("workspace", username) if username else None
+        else:
+            identity = ("workspace", "local") if local_session(self) else None
+        if identity:
+            self.owner, self.auth_user = identity
             return True
-        auth_user = basic_auth_user(self.headers.get("Authorization"))
-        if auth_user is not None:
-            self.auth_user = auth_user
-            return True
+
         log_event("auth.denied", path=urlparse(self.path).path, client=self.address_string())
         self.send_response(HTTPStatus.UNAUTHORIZED)
         self.send_header("WWW-Authenticate", f'Basic realm="{WEB_AUTH_REALM}", charset="UTF-8"')
@@ -3563,7 +3654,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def read_api_body(self) -> dict[str, Any]:
         body = read_json_body(self)
-        if "apiKey" in body and not browser_api_key_allowed(self.headers):
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object")
+        body["_owner"] = self.owner
+        body["_authUser"] = self.auth_user
+        if not local_session(self) and any(body.get(name) for name in ("accessKey", "secretKey", "securityToken")):
+            raise ValueError("Configure TOS credentials on the server")
+        if "apiKey" in body and not browser_api_key_allowed(self):
             raise RuntimeError("apiKey request field is disabled in production. Set ARK_API_KEY on the server.")
         return body
 
@@ -3599,7 +3696,7 @@ class Handler(BaseHTTPRequestHandler):
                     self,
                     {
                         "hasServerKey": bool(load_server_api_key()),
-                        "allowBrowserApiKey": browser_api_key_allowed(self.headers),
+                        "allowBrowserApiKey": browser_api_key_allowed(self),
                         "authUser": auth_user,
                         "hasTosKey": bool(load_tos_access_key() and load_tos_secret_key()),
                         "tosLocked": bool(saved_tos or (load_tos_access_key() and load_tos_secret_key())),
@@ -3616,18 +3713,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/tasks/"):
                 run_id = path.rsplit("/", 1)[-1]
+                require_owned_run(run_id, self.owner)
                 send_json(self, poll_task(run_id))
                 return
             if path.startswith("/outputs/"):
                 self.serve_output(path)
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
+        except FileNotFoundError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST)
         except Exception as exc:
             log_event("http.error", method="GET", path=self.path, error=str(exc))
             send_json(self, {"error": str(exc)}, status=500)
 
     def do_POST(self) -> None:
         try:
+            origin = self.headers.get("Origin")
+            if self.headers.get("Sec-Fetch-Site") == "cross-site" or (
+                origin and (urlparse(origin).scheme not in {"https", "http"}
+                            or urlparse(origin).netloc.lower() != self.headers.get("Host", "").lower())
+            ):
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
             if not self.ensure_authorized():
                 return
             auth_user = getattr(self, "auth_user", "")
@@ -3636,13 +3745,13 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 log_event("http.request", method="POST", path=path, client=self.address_string(), auth_user=auth_user)
             if path == "/api/tasks":
-                body = self.read_api_body()
-                if auth_user:
-                    body["_authUser"] = auth_user
-                send_json(self, create_task(body))
+                send_json(self, create_task(self.read_api_body()))
                 return
             if path == "/api/tos/check":
                 send_json(self, check_tos(self.read_api_body()))
+                return
+            if path == "/api/tos/save" and self.owner.startswith("access:"):
+                self.send_error(HTTPStatus.FORBIDDEN, "Configure shared storage on the server")
                 return
             if path == "/api/tos/save":
                 send_json(self, save_tos_config(self.read_api_body()))
@@ -3667,42 +3776,41 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/tasks/") and path.endswith("/cancel"):
                 run_id = path.split("/")[3]
+                require_owned_run(run_id, self.owner)
                 send_json(self, cancel_task(run_id))
                 return
             if path.startswith("/api/tasks/") and path.endswith("/download"):
                 run_id = path.split("/")[3]
+                require_owned_run(run_id, self.owner)
                 send_json(self, download_task_video(run_id))
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
+        except FileNotFoundError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST)
         except Exception as exc:
             log_event("http.error", method="POST", path=self.path, error=str(exc))
             send_json(self, {"error": str(exc)}, status=500)
 
     def serve_output(self, path: str) -> None:
         parts = path.split("/")
-        if len(parts) < 4:
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
-        run_id = safe_name(parts[2])
-        filename = safe_name(parts[3])
-        with TASK_LOCK:
-            output_dir = OUTPUT_DIRS.get(run_id)
-            task = TASKS.get(run_id)
-            if not output_dir and task:
-                output_dir = task.get("output_dir")
-        base_dir = Path(output_dir).resolve() if output_dir else (OUTPUT_ROOT / run_id).resolve()
-        target = (base_dir / filename).resolve()
-        try:
-            target.relative_to(base_dir)
-        except ValueError:
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
-        if not target.exists():
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
+        if len(parts) != 4:
+            raise FileNotFoundError("Unknown output")
+        run_id, filename = parts[2:]
+        record = require_owned_run(run_id, self.owner)
+        if not filename or filename != record.get("video") or not re.fullmatch(r"[A-Za-z0-9_-]+\.(?:mp4|mov|webm|m4v)", filename):
+            raise FileNotFoundError("Unknown output")
+        directory = run_directory(run_id)
+        target = directory / filename
+        if target.is_symlink() or target.resolve().parent != directory or not target.is_file():
+            raise FileNotFoundError("Unknown output")
+
         content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         data = target.read_bytes()
         self.send_response(HTTPStatus.OK)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -3710,6 +3818,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    if (ACCESS_TEAM or ACCESS_AUDIENCE) and (not ACCESS_AUDIENCE or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", ACCESS_TEAM)):
+        raise RuntimeError("Configure both SEEDANCE_ACCESS_TEAM (team slug) and SEEDANCE_ACCESS_AUDIENCE")
+    if not (ACCESS_TEAM or auth_enabled()) and HOST not in {"127.0.0.1", "::1", "localhost"}:
+        raise RuntimeError("Set SEEDANCE_WEB_PASSWORD or Cloudflare Access before binding external interfaces")
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     server = None
@@ -3732,13 +3844,15 @@ def main() -> int:
         print("API key: loaded from environment")
     else:
         print("API key: not set in environment; set ARK_API_KEY before production use")
-    if auth_enabled():
+    if ACCESS_TEAM or ACCESS_AUDIENCE:
+        print("Web auth: signed Cloudflare Access assertions required")
+    elif auth_enabled():
         if WEB_AUTH_ALLOW_ANY_USERNAME:
             print("Web auth: enabled; any non-empty username is accepted with the shared password")
         else:
             print(f"Web auth: enabled for user {WEB_AUTH_USERNAME}")
     else:
-        print("Web auth: disabled; set SEEDANCE_WEB_PASSWORD to require login")
+        print("Web auth: loopback-only local mode")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -75,5 +75,12 @@ TSUN_STATUS_REPORT_MIN_SECONDS=60
 - `ARK_API_KEY` 只放服务端环境变量。
 - 线上页面隐藏 API Key 输入框，后端拒绝带 `apiKey` 字段的请求体。
 - `SEEDANCE_ALLOW_BROWSER_API_KEY` 生产环境保持 `0` 或不设置；只有 localhost 本地调试才允许浏览器临时 Key。
-- 用户名优先读取 Cloudflare Access 邮箱，其次才使用 Basic Auth 用户名。
+- Cloudflare Access 模式从已验签的用户声明中取身份；Basic 模式将共享口令的成员视作同一工作区。
 - `video_status` 入账按状态变化或 `TSUN_STATUS_REPORT_MIN_SECONDS` 间隔节流，避免状态轮询刷爆主账本。
+
+## 部署与产物访问
+
+- 本机回环直连可免登录。Compose 默认仅发布至宿主机回环地址，并要求设置 `SEEDANCE_WEB_PASSWORD` 或启用 Cloudflare Access。宿主机上的 Tunnel 可以直接访问该回环端口。确需从其他机器接入时，在运行 Compose 的环境中设置 `SEEDANCE_PUBLISH_IP` 并使用 TLS 反向代理。
+- 保留同事各自的任务权限时，同时配置 `SEEDANCE_ACCESS_TEAM`（团队短名）和 `SEEDANCE_ACCESS_AUDIENCE`（该 Access 应用的 AUD）。服务端从指定团队的公钥验证签名、颁发者、受众和时效；任何一项失败都会拒绝请求。旧的仅转发邮箱头部署需要完成此配置。Basic 共享口令模式保留工作区级账户访问，自填用户名仅用于统计。
+- API 上游固定为火山方舟北京 HTTPS 接口。共享 TOS 使用服务端设置的桶、区域及端点。输出位置由启动环境的 `SEEDANCE_OUTPUT_ROOT` 指定。
+- 新下载的视频附有任务归属及已导出文件记录，服务重启后仍可下载。旧任务的所有权无法从旧日志可靠还原。原文件仍在磁盘，单工作区可按供应商任务 ID 重新查询和下载。多用户 Access 模式只向创建者提供升级后的任务。

@@ -8,7 +8,7 @@ services:
     env_file:
       - ${SEEDANCE_ENV_FILE:-.env.seedance-web}
     ports:
-      - "8080:8080"
+      - "${SEEDANCE_PUBLISH_IP:-127.0.0.1}:8080:8080"
     volumes:
       - seedance-web-data:/data
     restart: unless-stopped
