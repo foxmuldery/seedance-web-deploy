@@ -80,6 +80,8 @@ TSUN_STATUS_REPORT_MIN_SECONDS=60
 
 ## 部署与产物访问
 
+升级时部署脚本会保留服务器上的旧 `.env.seedance-web`。如果以前照抄过示例口令，请先在该文件或实际密钥管理器中轮换 `SEEDANCE_WEB_PASSWORD`，随后重新创建容器以加载新值。Basic 模式会在监听端口前拒绝旧示例口令。如果使用 Cloudflare Access，可以从运行环境移除旧 Basic 口令。其他复用了该值的服务也应独立轮换。
+
 - 本机回环直连可免登录。Compose 默认仅发布至宿主机回环地址，并要求设置 `SEEDANCE_WEB_PASSWORD` 或启用 Cloudflare Access。宿主机上的 Tunnel 可以直接访问该回环端口。确需从其他机器接入时，在运行 Compose 的环境中设置 `SEEDANCE_PUBLISH_IP` 并使用 TLS 反向代理。
 - 保留同事各自的任务权限时，同时配置 `SEEDANCE_ACCESS_TEAM`（团队短名）和 `SEEDANCE_ACCESS_AUDIENCE`（该 Access 应用的 AUD）。服务端从指定团队的公钥验证签名、颁发者、受众和时效；任何一项失败都会拒绝请求。旧的仅转发邮箱头部署需要完成此配置。Basic 共享口令模式保留工作区级账户访问，自填用户名仅用于统计。
 - API 上游固定为火山方舟北京 HTTPS 接口。共享 TOS 使用服务端设置的桶、区域及端点。输出位置由启动环境的 `SEEDANCE_OUTPUT_ROOT` 指定。

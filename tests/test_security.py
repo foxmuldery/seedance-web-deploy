@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 import os
@@ -89,6 +90,26 @@ class SecurityTests(unittest.TestCase):
             auth = base64.b64encode(b"operator:unit-only").decode()
             self.request("GET", "/", headers={"Authorization": "Basic " + auth})
             self.assertEqual(self.status, 200)
+        self.upstream.assert_not_called()
+
+    def test_retired_basic_password_stops_startup_and_rejects_requests(self):
+        retired = "previous-public-test-fixture"
+        digest = hashlib.sha256(retired.encode()).hexdigest()
+        header = {"Authorization": "Basic " + base64.b64encode(("operator:" + retired).encode()).decode()}
+        with patch.multiple(app, RETIRED_BASIC_PASSWORD_SHA256=digest, WEB_AUTH_PASSWORD=retired):
+            for host in ("0.0.0.0", "127.0.0.1"):
+                with self.subTest(host=host), patch.object(app, "HOST", host), patch.object(app, "ThreadingHTTPServer") as server:
+                    with self.assertRaisesRegex(RuntimeError, "retired example"):
+                        app.main()
+                    server.assert_not_called()
+                    self.request("POST", "/api/tasks", {"payload": {"model": "fixture", "content": [1]}}, headers=header)
+                    self.assertEqual(self.status, 401)
+            with patch.multiple(app, HOST="0.0.0.0", WEB_AUTH_PASSWORD="新的测试口令"):
+                self.request("GET", "/", headers=header)
+                self.assertEqual(self.status, 401)
+                fresh = base64.b64encode("operator:新的测试口令".encode()).decode()
+                self.request("GET", "/", headers={"Authorization": "Basic " + fresh})
+                self.assertEqual(self.status, 200)
         self.upstream.assert_not_called()
 
     def test_real_signature_and_claims(self):

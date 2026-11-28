@@ -57,6 +57,8 @@ DEFAULT_TOS_TIMEOUT = int(os.getenv("TOS_REQUEST_TIMEOUT", "300"))
 MAX_TOS_UPLOAD_BYTES = int(os.getenv("SEEDANCE_MAX_TOS_UPLOAD_BYTES", str(30 * 1024 * 1024)))
 WEB_AUTH_USERNAME = os.getenv("SEEDANCE_WEB_USERNAME", "tusun")
 WEB_AUTH_PASSWORD = os.getenv("SEEDANCE_WEB_PASSWORD", "")
+# Fingerprint of the retired password shipped in the original public example.
+RETIRED_BASIC_PASSWORD_SHA256 = "777522f2e398b69462445a797d401a70675c13cb89535981a06f4bb4bfd0db7e"
 WEB_AUTH_ALLOW_ANY_USERNAME = os.getenv("SEEDANCE_WEB_ALLOW_ANY_USERNAME", "1").strip().lower() not in {"0", "false", "no", "off"}
 WEB_AUTH_REALM = os.getenv("SEEDANCE_WEB_AUTH_REALM", "Tusun Seedance")
 TSUN_USAGE_ENDPOINT = os.getenv("TSUN_USAGE_ENDPOINT", "https://voice.bianjuziyuan.com/api/usage/events").strip()
@@ -2783,6 +2785,11 @@ def send_json(handler: BaseHTTPRequestHandler, data: Any, status: int = 200) -> 
     handler.wfile.write(raw)
 
 
+def retired_basic_password_configured() -> bool:
+    fingerprint = hashlib.sha256(WEB_AUTH_PASSWORD.strip().encode("utf-8")).hexdigest()
+    return hmac.compare_digest(fingerprint, RETIRED_BASIC_PASSWORD_SHA256)
+
+
 def auth_enabled() -> bool:
     return bool(WEB_AUTH_PASSWORD)
 
@@ -2814,7 +2821,7 @@ def cloudflare_access_identity(headers: Any) -> tuple[str, str] | None:
 
 
 def basic_auth_user(header: str | None) -> str | None:
-    if not auth_enabled():
+    if not auth_enabled() or retired_basic_password_configured():
         return None
     if not header or not header.startswith("Basic "):
         return None
@@ -2826,9 +2833,9 @@ def basic_auth_user(header: str | None) -> str | None:
     username = username.strip()
     if not sep or not username:
         return None
-    if not hmac.compare_digest(password, WEB_AUTH_PASSWORD):
+    if not hmac.compare_digest(password.encode("utf-8"), WEB_AUTH_PASSWORD.encode("utf-8")):
         return None
-    if not WEB_AUTH_ALLOW_ANY_USERNAME and not hmac.compare_digest(username, WEB_AUTH_USERNAME):
+    if not WEB_AUTH_ALLOW_ANY_USERNAME and not hmac.compare_digest(username.encode("utf-8"), WEB_AUTH_USERNAME.encode("utf-8")):
         return None
     return username
 
@@ -3818,6 +3825,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    if not (ACCESS_TEAM or ACCESS_AUDIENCE) and retired_basic_password_configured():
+        raise RuntimeError("Replace the retired example SEEDANCE_WEB_PASSWORD in the existing environment before starting")
     if (ACCESS_TEAM or ACCESS_AUDIENCE) and (not ACCESS_AUDIENCE or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", ACCESS_TEAM)):
         raise RuntimeError("Configure both SEEDANCE_ACCESS_TEAM (team slug) and SEEDANCE_ACCESS_AUDIENCE")
     if not (ACCESS_TEAM or auth_enabled()) and HOST not in {"127.0.0.1", "::1", "localhost"}:
